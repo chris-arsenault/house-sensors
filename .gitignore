@@ -5,3 +5,7 @@
 __pycache__/
 *.py[cod]
 firmware/**/secrets.py
+
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
