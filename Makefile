@@ -1,20 +1,18 @@
-.PHONY: ci compose-config dashboards firmware-check lint test docker-build-images terraform-fmt-check dev-install
+.PHONY: ci dashboards firmware-check lint test docker-build-images terraform-fmt-check dev-install
 
 ci: lint dashboards terraform-fmt-check test docker-build-images
 
 dev-install:
 	python3 -m pip install -r requirements-dev.txt
 
-compose-config:
-	docker compose --env-file .env.example -f compose.yaml config >/tmp/house-sensors-compose.yaml
-
-lint: compose-config
+lint:
 	python3 -m ruff check collectors jobs tests
 	$(MAKE) firmware-check
 	sh -n management/volt-event/docker-entrypoint.sh
 
 terraform-fmt-check:
 	terraform fmt -check -recursive infrastructure/terraform
+	terraform fmt -check -recursive infrastructure/k3s
 
 dashboards:
 	find observability/dashboards -name '*.json' -print0 | xargs -0 -r -n1 jq empty
