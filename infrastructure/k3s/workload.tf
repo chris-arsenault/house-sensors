@@ -33,7 +33,7 @@ data "aws_ssm_parameter" "raw_archive_role_arn" {
 locals {
   enrollment_url = "https://trust.local.ahara.io:8443"
   influx_url     = "http://192.168.66.3:18086"
-  collector_url  = "http://192.168.30.2:8850"
+  collector_url  = "https://collector.local.ahara.io:8443"
   image_prefix   = "ghcr.io/chris-arsenault/house-sensors"
 
   otel_env = {
