@@ -75,7 +75,8 @@ resource "kubernetes_namespace_v1" "house_sensors" {
 
 # Shared single-node local-path PVC storing the three small JSON checkpoint
 # files under separate subPaths (downsampling-medium, downsampling-long,
-# raw-archive) so raw-archive-cleanup can mount the downsampling state dirs :ro.
+# raw-archive) so downsampling-long and raw-archive-cleanup can mount the
+# upstream downsampling state dirs :ro.
 resource "kubernetes_persistent_volume_claim_v1" "state" {
   wait_until_bound = false
 
@@ -584,6 +585,7 @@ resource "kubernetes_deployment_v1" "downsampling_long" {
               DOWNSAMPLE_DST_BUCKET                = "sensors-long"
               DOWNSAMPLE_MEASUREMENT               = "sensors"
               DOWNSAMPLE_STATE_FILE                = "/state/medium_to_long_state.json"
+              DOWNSAMPLE_MEDIUM_STATE_FILE         = "/downsampling-medium-state/raw_to_medium_state.json"
               DOWNSAMPLE_DAYS_BACK                 = "365"
               DOWNSAMPLE_CHUNK_MINUTES             = "60"
               DOWNSAMPLE_WRITE_BATCH_SIZE          = "2500"
@@ -611,6 +613,12 @@ resource "kubernetes_deployment_v1" "downsampling_long" {
             name       = "state"
             mount_path = "/state"
             sub_path   = "downsampling-long"
+          }
+          volume_mount {
+            name       = "state"
+            mount_path = "/downsampling-medium-state"
+            sub_path   = "downsampling-medium"
+            read_only  = true
           }
 
           resources {
@@ -707,6 +715,7 @@ resource "kubernetes_deployment_v1" "raw_archive_cleanup" {
               RAW_ARCHIVE_S3_PREFIX                           = "house-sensors/raw"
               RAW_ARCHIVE_RAW_BUCKETS                         = "environment-data,voltage-data"
               RAW_ARCHIVE_MEDIUM_BUCKET                       = "sensors-medium"
+              RAW_ARCHIVE_LONG_BUCKET                         = "sensors-long"
               RAW_ARCHIVE_MEDIUM_MEASUREMENT                  = "sensors"
               RAW_ARCHIVE_STATE_FILE                          = "/state/raw_archive_cleanup_state.json"
               RAW_ARCHIVE_MEDIUM_STATE_FILE                   = "/downsampling-medium-state/raw_to_medium_state.json"

@@ -48,6 +48,12 @@ telemetry = telemetry_from_env("house-sensors.downsampling-long")
 
 
 @dataclass(frozen=True)
+class MediumCoverage:
+    start: dt.datetime | None
+    stop: dt.datetime | None
+
+
+@dataclass(frozen=True)
 class Config:
     influx_url: str
     influx_token: str
@@ -77,6 +83,7 @@ class Config:
     dst_retention_seconds: int
     abs_bounds: dict[str, dict[str, float | None]]
     initial_hour_thresholds: dict[str, dict[str, float | int | None]]
+    medium_state_file: Path | None = None
 
 
 def _split_csv(value: str | None, default: list[str]) -> list[str]:
@@ -154,6 +161,7 @@ def load_config(args: argparse.Namespace) -> Config:
 
     abs_bounds = _normalize_abs_bounds(_json_env("DOWNSAMPLE_ABS_BOUNDS_JSON", {}), params)
     hour_thresholds = _normalize_hour_thresholds(_json_env("DOWNSAMPLE_HOUR_THRESH_JSON", {}), params)
+    medium_state_raw = (os.getenv("DOWNSAMPLE_MEDIUM_STATE_FILE") or "").strip()
 
     config = Config(
         influx_url=os.getenv("INFLUX_URL", ""),
@@ -174,6 +182,7 @@ def load_config(args: argparse.Namespace) -> Config:
         advance_empty_windows=_as_bool(os.getenv("DOWNSAMPLE_ADVANCE_EMPTY_WINDOWS"), False),
         dry_run=args.dry_run or _as_bool(os.getenv("DOWNSAMPLE_DRY_RUN")),
         state_file=Path(os.getenv("DOWNSAMPLE_STATE_FILE", DEFAULT_STATE_FILE)),
+        medium_state_file=Path(medium_state_raw) if medium_state_raw else None,
         interval_seconds=int(os.getenv("DOWNSAMPLE_INTERVAL_SECONDS", "3600")),
         delay_minutes=int(os.getenv("DOWNSAMPLE_DELAY_MINUTES", "10")),
         quantile=float(os.getenv("DOWNSAMPLE_THRESHOLD_QUANTILE", "0.95")),
@@ -259,15 +268,55 @@ def _floor_hour(value: dt.datetime) -> dt.datetime:
     return value.astimezone(tzutc()).replace(minute=0, second=0, microsecond=0)
 
 
-def select_window(config: Config, state: dict[str, Any]) -> tuple[dt.datetime, dt.datetime]:
+def load_medium_coverage(config: Config) -> MediumCoverage | None:
+    if config.medium_state_file is None:
+        return None
+    if not config.medium_state_file.exists():
+        return MediumCoverage(start=None, stop=None)
+    try:
+        raw = json.loads(config.medium_state_file.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Medium state file is not valid JSON: {config.medium_state_file}") from exc
+    start = raw.get("coverage_start_iso")
+    stop = raw.get("coverage_stop_iso") or raw.get("last_stop_iso")
+    return MediumCoverage(
+        start=_parse_time(start) if start else None,
+        stop=_parse_time(stop) if stop else None,
+    )
+
+
+def select_window(
+    config: Config,
+    state: dict[str, Any],
+    *,
+    medium_coverage: MediumCoverage | None = None,
+) -> tuple[dt.datetime, dt.datetime]:
+    if medium_coverage is None and config.medium_state_file is not None:
+        medium_coverage = load_medium_coverage(config)
+
+    medium_stop: dt.datetime | None = None
+    medium_start: dt.datetime | None = None
+    if config.medium_state_file is not None:
+        if medium_coverage is None or medium_coverage.stop is None:
+            raise ValueError("Medium downsampling state has no coverage_stop_iso yet; waiting for medium backfill")
+        medium_stop = _floor_hour(medium_coverage.stop)
+        if medium_coverage.start is not None:
+            medium_start = _floor_hour(medium_coverage.start)
+
     if config.start_iso and config.end_iso:
         start = _parse_time(config.start_iso)
         stop = _parse_time(config.end_iso)
+        if medium_stop is not None:
+            stop = min(stop, medium_stop)
     else:
         now = dt.datetime.now(tz=tzutc())
         stop = _floor_hour(now - dt.timedelta(minutes=config.delay_minutes))
+        if medium_stop is not None:
+            stop = min(stop, medium_stop)
         if state.get("last_stop_iso"):
             start = _parse_time(state["last_stop_iso"])
+        elif medium_start is not None:
+            start = max(stop - dt.timedelta(days=config.days_back), medium_start)
         else:
             start = stop - dt.timedelta(days=config.days_back)
 
@@ -743,7 +792,10 @@ def run_once(config: Config) -> dict[str, Any]:
         bucket_id = ensure_destination_bucket(config)
         if sync_destination_bucket_identity(config, state, bucket_id):
             save_state(config, state)
-    start, stop = select_window(config, state)
+    medium_coverage = load_medium_coverage(config)
+    medium_stop = _floor_hour(medium_coverage.stop) if medium_coverage and medium_coverage.stop else None
+    medium_start = _floor_hour(medium_coverage.start) if medium_coverage and medium_coverage.start else None
+    start, stop = select_window(config, state, medium_coverage=medium_coverage)
     chunk = dt.timedelta(minutes=config.chunk_minutes)
     totals = {"chunks": 0, "hours": 0, "series": 0, "anom_series": 0, "wrote": 0, "wrote_1s": 0}
     hour_thresholds = _normalize_hour_thresholds(state.get("hour_thresholds") or {}, config.params)
@@ -777,8 +829,20 @@ def run_once(config: Config) -> dict[str, Any]:
             for key in ("hours", "series", "anom_series", "wrote", "wrote_1s"):
                 totals[key] += stats[key]
 
-            should_advance = config.advance_empty_windows or stats["series"] > 0 or stats["wrote"] > 0 or stats["wrote_1s"] > 0
+            confirmed_empty = (
+                medium_stop is not None
+                and nxt <= medium_stop
+                and (medium_start is None or cur >= medium_start)
+            )
+            has_data = stats["series"] > 0 or stats["wrote"] > 0 or stats["wrote_1s"] > 0
+            should_advance = config.advance_empty_windows or confirmed_empty or has_data
             if not config.dry_run and should_advance:
+                if not has_data and confirmed_empty:
+                    log.info(
+                        "advancing state for confirmed empty window behind medium coverage_stop [%s -> %s]",
+                        _iso(cur),
+                        _iso(nxt),
+                    )
                 state["hour_thresholds"] = hour_thresholds
                 state["last_stop_iso"] = _iso(nxt)
                 state["coverage_stop_iso"] = _iso(nxt)

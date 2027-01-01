@@ -11,6 +11,7 @@ the retention window.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import gzip
 import json
@@ -24,7 +25,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,17 @@ DEFAULT_STATE_FILE = "/state/raw_archive_cleanup_state.json"
 DEFAULT_MEDIUM_STATE_FILE = "/downsampling-medium-state/raw_to_medium_state.json"
 DEFAULT_LONG_STATE_FILE = "/downsampling-long-state/medium_to_long_state.json"
 DEFAULT_RAW_BUCKETS = ["environment-data", "voltage-data"]
+DEFAULT_RAW_BUCKET_MEASUREMENTS: dict[str, list[str]] = {
+    "voltage-data": ["voltage_monitoring"],
+    "environment-data": ["environment"],
+}
+DEFAULT_DELETE_TIMEOUT_SECONDS = 180
+DEFAULT_DELETE_CHUNK_MAX_HOURS = 24
+
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_RFC3339_RE = re.compile(
+    r"^(?P<base>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(?P<frac>\d+))?(?P<tz>[Zz]|[+-]\d{2}:\d{2})?$"
+)
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO), format="%(asctime)s | %(levelname)s | %(message)s")
@@ -60,6 +72,8 @@ telemetry = telemetry_from_env("house-sensors.raw-archive-cleanup")
 class Coverage:
     start: dt.datetime | None
     stop: dt.datetime | None
+    bucket_id: str | None = None
+    bucket_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +99,11 @@ class Config:
     archive_start_iso: str | None
     dry_run: bool
     delete_enabled: bool
+    long_bucket: str = "sensors-long"
+    raw_bucket_measurements: dict[str, list[str]] = field(
+        default_factory=lambda: copy.deepcopy(DEFAULT_RAW_BUCKET_MEASUREMENTS)
+    )
+    delete_timeout_seconds: int = DEFAULT_DELETE_TIMEOUT_SECONDS
 
 
 def _split_csv(value: str | None, default: list[str]) -> list[str]:
@@ -99,14 +118,46 @@ def _as_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
+def _normalize_measurement_list(bucket: str, value: Any) -> list[str]:
+    if isinstance(value, str):
+        items = [value.strip()] if value.strip() else []
+    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+        items = [item.strip() for item in value if item.strip()]
+    else:
+        raise ValueError(f"RAW_ARCHIVE_BUCKET_MEASUREMENTS[{bucket!r}] must be a string or list of strings")
+    if not items:
+        raise ValueError(f"RAW_ARCHIVE_BUCKET_MEASUREMENTS[{bucket!r}] must contain at least one measurement")
+    return items
+
+
+def _parse_bucket_measurements(raw_json: str | None) -> dict[str, list[str]]:
+    measurements = copy.deepcopy(DEFAULT_RAW_BUCKET_MEASUREMENTS)
+    if raw_json is None or raw_json.strip() == "":
+        return measurements
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError("RAW_ARCHIVE_BUCKET_MEASUREMENTS must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("RAW_ARCHIVE_BUCKET_MEASUREMENTS must be a JSON object mapping bucket names to measurements")
+    for bucket, value in parsed.items():
+        if not isinstance(bucket, str) or not bucket.strip():
+            raise ValueError("RAW_ARCHIVE_BUCKET_MEASUREMENTS keys must be non-empty strings")
+        measurements[bucket.strip()] = _normalize_measurement_list(bucket.strip(), value)
+    return measurements
+
+
 def load_config(args: argparse.Namespace) -> Config:
+    raw_bucket_measurements = _parse_bucket_measurements(os.getenv("RAW_ARCHIVE_BUCKET_MEASUREMENTS"))
     config = Config(
         influx_url=os.getenv("INFLUX_URL", ""),
         influx_token=os.getenv("INFLUX_TOKEN", ""),
         influx_org=os.getenv("INFLUX_ORG", "ahara"),
         raw_buckets=_split_csv(os.getenv("RAW_ARCHIVE_RAW_BUCKETS"), DEFAULT_RAW_BUCKETS),
         medium_bucket=os.getenv("RAW_ARCHIVE_MEDIUM_BUCKET", "sensors-medium"),
+        long_bucket=os.getenv("RAW_ARCHIVE_LONG_BUCKET", "sensors-long"),
         medium_measurement=os.getenv("RAW_ARCHIVE_MEDIUM_MEASUREMENT", "sensors"),
+        raw_bucket_measurements=raw_bucket_measurements,
         state_file=Path(os.getenv("RAW_ARCHIVE_STATE_FILE", DEFAULT_STATE_FILE)),
         medium_state_file=Path(os.getenv("RAW_ARCHIVE_MEDIUM_STATE_FILE", DEFAULT_MEDIUM_STATE_FILE)),
         long_state_file=Path(os.getenv("RAW_ARCHIVE_LONG_STATE_FILE", DEFAULT_LONG_STATE_FILE)),
@@ -119,6 +170,7 @@ def load_config(args: argparse.Namespace) -> Config:
         chunk_hours=int(os.getenv("RAW_ARCHIVE_CHUNK_HOURS", "24")),
         chunk_sleep_seconds=float(os.getenv("RAW_ARCHIVE_CHUNK_SLEEP_SECONDS", "0")),
         interval_seconds=int(os.getenv("RAW_ARCHIVE_INTERVAL_SECONDS", "3600")),
+        delete_timeout_seconds=int(os.getenv("RAW_ARCHIVE_DELETE_TIMEOUT_SECONDS", str(DEFAULT_DELETE_TIMEOUT_SECONDS))),
         archive_start_iso=args.start or os.getenv("RAW_ARCHIVE_START_ISO"),
         dry_run=args.dry_run or _as_bool(os.getenv("RAW_ARCHIVE_DRY_RUN")),
         delete_enabled=_as_bool(os.getenv("RAW_ARCHIVE_DELETE_ENABLED"), True),
@@ -143,6 +195,10 @@ def load_config(args: argparse.Namespace) -> Config:
         raise ValueError("RAW_ARCHIVE_CHUNK_SLEEP_SECONDS cannot be negative")
     if config.interval_seconds <= 0:
         raise ValueError("RAW_ARCHIVE_INTERVAL_SECONDS must be positive")
+    if config.delete_timeout_seconds <= 0:
+        raise ValueError("RAW_ARCHIVE_DELETE_TIMEOUT_SECONDS must be positive")
+    for bucket in config.raw_buckets:
+        raw_delete_predicates(config, bucket)
     return config
 
 
@@ -195,9 +251,13 @@ def load_coverage(path: Path) -> Coverage:
     raw = _json_read(path)
     start = raw.get("coverage_start_iso")
     stop = raw.get("coverage_stop_iso") or raw.get("last_stop_iso")
+    bucket_id = raw.get("medium_bucket_id") or raw.get("dst_bucket_id")
+    bucket_name = raw.get("medium_bucket_name") or raw.get("dst_bucket_name")
     return Coverage(
         start=_parse_time(start) if start else None,
         stop=_parse_time(stop) if stop else None,
+        bucket_id=bucket_id,
+        bucket_name=bucket_name,
     )
 
 
@@ -280,9 +340,35 @@ def _field_value(value: Any) -> str:
     return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _timestamp_ns(value: dt.datetime) -> int:
-    timestamp = value.astimezone(tzutc()).timestamp()
-    return int(round(timestamp * 1_000_000_000))
+def _timestamp_ns(value: dt.datetime | str) -> int:
+    if isinstance(value, str):
+        match = _RFC3339_RE.match(value.strip())
+        if not match:
+            raise ValueError(f"Unsupported RFC3339 timestamp: {value!r}")
+        tz_part = match.group("tz") or "+00:00"
+        if tz_part in {"Z", "z"}:
+            tz_part = "+00:00"
+        base_dt = dt.datetime.fromisoformat(f"{match.group('base')}{tz_part}").astimezone(dt.timezone.utc)
+        delta = base_dt - _EPOCH
+        whole_seconds = delta.days * 86_400 + delta.seconds
+        frac = match.group("frac") or ""
+        nanos = int(frac.ljust(9, "0")[:9]) if frac else 0
+        return whole_seconds * 1_000_000_000 + nanos
+
+    utc_dt = value.replace(tzinfo=dt.timezone.utc) if value.tzinfo is None else value.astimezone(dt.timezone.utc)
+    extra_nanos = int(getattr(utc_dt, "nanosecond", 0))
+    base_dt = dt.datetime(
+        utc_dt.year,
+        utc_dt.month,
+        utc_dt.day,
+        utc_dt.hour,
+        utc_dt.minute,
+        utc_dt.second,
+        tzinfo=dt.timezone.utc,
+    )
+    delta = base_dt - _EPOCH
+    whole_seconds = delta.days * 86_400 + delta.seconds
+    return whole_seconds * 1_000_000_000 + utc_dt.microsecond * 1_000 + extra_nanos
 
 
 def record_to_line_protocol(record: Any) -> str:
@@ -329,12 +415,18 @@ def discover_bucket_start(config: Config, ic: Any, bucket: str, stop: dt.datetim
 from(bucket: {_flux_string(bucket)})
   |> range(start: 0, stop: time(v: {_flux_string(_iso(stop))}))
   |> keep(columns: ["_time"])
+  |> group()
   |> sort(columns: ["_time"])
   |> limit(n: 1)
 """
+    earliest: dt.datetime | None = None
     for table in ic.query_api().query(flux):
         for record in table.records:
-            return _floor_hour(record.get_time())
+            ts = record.get_time()
+            if ts is not None and (earliest is None or ts < earliest):
+                earliest = ts
+    if earliest is not None:
+        return _floor_hour(earliest)
     return stop
 
 
@@ -416,7 +508,26 @@ def _set_state_stop(state: dict[str, Any], section: str, name: str, stop: dt.dat
     state[section][name]["last_stop_iso"] = _iso(stop)
 
 
-def _influx_api(config: Config, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _escape_predicate_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def raw_delete_predicates(config: Config, bucket: str) -> list[str]:
+    if bucket not in config.raw_bucket_measurements:
+        raise ValueError(f"Refusing unqualified delete: no measurement predicate configured for raw bucket {bucket!r}")
+    measurements = _normalize_measurement_list(bucket, config.raw_bucket_measurements[bucket])
+    return [f'_measurement="{_escape_predicate_string(measurement)}"' for measurement in measurements]
+
+
+def _influx_api(
+    config: Config,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: int = 30,
+    not_found_ok: bool = False,
+) -> dict[str, Any]:
     url = f"{config.influx_url.rstrip('/')}{path}"
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
@@ -428,12 +539,169 @@ def _influx_api(config: Config, method: str, path: str, payload: dict[str, Any] 
 
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
             return json.loads(raw or "{}")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 404 and not_found_ok:
+            return {}
         raise RuntimeError(f"InfluxDB API {method} {path} failed with HTTP {exc.code}: {detail}") from exc
+
+
+def get_bucket_id(config: Config, bucket_name: str) -> str | None:
+    query = urllib.parse.urlencode({"name": bucket_name, "org": config.influx_org})
+    buckets = _influx_api(config, "GET", f"/api/v2/buckets?{query}", not_found_ok=True).get("buckets") or []
+    for bucket in buckets:
+        if bucket.get("name") == bucket_name:
+            return bucket.get("id")
+    return None
+
+
+def verify_derived_bucket(config: Config, bucket_name: str, coverage: Coverage) -> bool:
+    live_id = get_bucket_id(config, bucket_name)
+    if not live_id:
+        log.error("refusing delete: derived bucket does not exist in InfluxDB | bucket=%s", bucket_name)
+        return False
+    if coverage.bucket_name and coverage.bucket_name != bucket_name:
+        log.error(
+            "refusing delete: derived bucket name mismatch | expected=%s state=%s",
+            bucket_name,
+            coverage.bucket_name,
+        )
+        return False
+    if not coverage.bucket_id:
+        log.error("refusing delete: state file has no recorded bucket_id for %s", bucket_name)
+        return False
+    if coverage.bucket_id != live_id:
+        log.error(
+            "refusing delete: derived bucket identity mismatch | bucket=%s state_id=%s live_id=%s",
+            bucket_name,
+            coverage.bucket_id,
+            live_id,
+        )
+        return False
+    return True
+
+
+def _record_exported_chunk(
+    state: dict[str, Any],
+    config: Config,
+    bucket: str,
+    start: dt.datetime,
+    stop: dt.datetime,
+    rows: int,
+) -> None:
+    state.setdefault("raw_exports", {})
+    bucket_state = state["raw_exports"].setdefault(bucket, {})
+    bucket_state.setdefault("start_iso", _iso(start))
+    chunks = bucket_state.setdefault("chunks", [])
+    start_iso = _iso(start)
+    stop_iso = _iso(stop)
+    entry: dict[str, Any] = {
+        "start_iso": start_iso,
+        "stop_iso": stop_iso,
+        "rows": rows,
+        "verified_empty": rows == 0,
+    }
+    if rows > 0:
+        entry["s3_key"] = _archive_key(config, bucket, start, stop)
+
+    for idx, existing in enumerate(chunks):
+        if existing.get("start_iso") == start_iso and existing.get("stop_iso") == stop_iso:
+            chunks[idx] = entry
+            return
+    chunks.append(entry)
+
+
+def _prune_deleted_chunks(state: dict[str, Any], bucket: str, deleted_stop: dt.datetime) -> None:
+    bucket_state = (state.get("raw_exports") or {}).get(bucket)
+    if not isinstance(bucket_state, dict):
+        return
+    chunks = bucket_state.get("chunks")
+    if not isinstance(chunks, list):
+        return
+    bucket_state["chunks"] = [
+        chunk
+        for chunk in chunks
+        if isinstance(chunk, dict) and chunk.get("stop_iso") and _parse_time(chunk["stop_iso"]) > deleted_stop
+    ]
+
+
+def _head_object_non_empty(s3: Any, bucket_name: str, key: str) -> bool:
+    if s3 is None:
+        log.error("S3 archive verification failed: no S3 client available for s3://%s/%s", bucket_name, key)
+        return False
+    try:
+        response = s3.head_object(Bucket=bucket_name, Key=key)
+    except Exception as exc:
+        log.error("S3 archive verification failed for s3://%s/%s: %s", bucket_name, key, exc)
+        return False
+    content_length = response.get("ContentLength", 0) if isinstance(response, dict) else 0
+    if isinstance(content_length, bool) or not isinstance(content_length, int) or content_length <= 0:
+        log.error(
+            "S3 archive verification failed: empty object (ContentLength=%r) for s3://%s/%s",
+            content_length,
+            bucket_name,
+            key,
+        )
+        return False
+    return True
+
+
+def verify_s3_archive_window(
+    config: Config,
+    s3: Any,
+    state: dict[str, Any],
+    bucket: str,
+    start: dt.datetime,
+    stop: dt.datetime,
+) -> bool:
+    if start >= stop:
+        return True
+
+    raw_chunks = ((state.get("raw_exports") or {}).get(bucket) or {}).get("chunks") or []
+    overlapping: list[tuple[dt.datetime, dt.datetime, dict[str, Any]]] = []
+    for chunk in raw_chunks:
+        if not isinstance(chunk, dict):
+            continue
+        c_start_iso = chunk.get("start_iso")
+        c_stop_iso = chunk.get("stop_iso")
+        if not c_start_iso or not c_stop_iso:
+            continue
+        c_start = _parse_time(c_start_iso)
+        c_stop = _parse_time(c_stop_iso)
+        if c_start < c_stop and c_start < stop and c_stop > start:
+            overlapping.append((c_start, c_stop, chunk))
+    overlapping.sort(key=lambda item: (item[0], item[1]))
+
+    chunk_delta = dt.timedelta(hours=config.chunk_hours)
+    pos = start
+    while pos < stop:
+        covering = [item for item in overlapping if item[0] <= pos < item[1]]
+        if covering:
+            c_start, c_stop, chunk = max(covering, key=lambda item: item[1])
+            if chunk.get("rows") == 0 and chunk.get("verified_empty") is True:
+                pos = min(c_stop, stop)
+                continue
+            key = chunk.get("s3_key") or _archive_key(config, bucket, c_start, c_stop)
+            if not _head_object_non_empty(s3, config.s3_bucket, key):
+                return False
+            pos = min(c_stop, stop)
+            continue
+
+        future_starts = [item[0] for item in overlapping if item[0] > pos]
+        gap_end = min(stop, min(future_starts)) if future_starts else stop
+        gap_cur = pos
+        while gap_cur < gap_end:
+            gap_nxt = min(gap_cur + chunk_delta, gap_end)
+            key = _archive_key(config, bucket, gap_cur, gap_nxt)
+            if not _head_object_non_empty(s3, config.s3_bucket, key):
+                return False
+            gap_cur = gap_nxt
+        pos = gap_end
+
+    return True
 
 
 def delete_window(config: Config, bucket: str, start: dt.datetime, stop: dt.datetime, predicate: str = "") -> bool:
@@ -443,6 +711,8 @@ def delete_window(config: Config, bucket: str, start: dt.datetime, stop: dt.date
     if config.dry_run:
         log.info("dry-run delete skipped | bucket=%s window=[%s -> %s] predicate=%s", bucket, _iso(start), _iso(stop), predicate)
         return False
+    if not predicate or not predicate.strip():
+        raise ValueError(f"Refusing unqualified delete without predicate for bucket {bucket!r}")
 
     query = urllib.parse.urlencode({"org": config.influx_org, "bucket": bucket})
     _influx_api(
@@ -454,6 +724,7 @@ def delete_window(config: Config, bucket: str, start: dt.datetime, stop: dt.date
             "stop": _iso(stop),
             "predicate": predicate,
         },
+        timeout=config.delete_timeout_seconds,
     )
     log.info("deleted Influx window | bucket=%s window=[%s -> %s] predicate=%s", bucket, _iso(start), _iso(stop), predicate)
     return True
@@ -481,6 +752,7 @@ def archive_raw(config: Config, state: dict[str, Any], ic: Any, s3: Any, stop: d
             totals["chunks"] += 1
             totals["rows"] += rows
             if not config.dry_run:
+                _record_exported_chunk(state, config, bucket, cur, nxt, rows)
                 _set_state_stop(state, "raw_exports", bucket, nxt)
                 save_state(config, state)
             cur = nxt
@@ -490,7 +762,36 @@ def archive_raw(config: Config, state: dict[str, Any], ic: Any, s3: Any, stop: d
     return totals
 
 
-def cleanup_raw(config: Config, state: dict[str, Any], medium: Coverage, long: Coverage) -> int:
+def _delete_chunk_delta(config: Config) -> dt.timedelta:
+    return dt.timedelta(hours=min(config.chunk_hours, DEFAULT_DELETE_CHUNK_MAX_HOURS))
+
+
+def cleanup_raw(
+    config: Config,
+    state: dict[str, Any],
+    medium: Coverage,
+    long: Coverage,
+    *,
+    s3: Any = None,
+    now: dt.datetime | None = None,
+) -> int:
+    if not config.delete_enabled:
+        log.info("raw cleanup disabled")
+        return 0
+    if medium.stop is None or long.stop is None:
+        log.info("raw cleanup waiting for downsampling coverage stop")
+        return 0
+
+    effective_now = now or dt.datetime.now(tz=tzutc())
+    retention_stop = _floor_hour(effective_now - dt.timedelta(days=config.raw_retention_days))
+
+    if not config.dry_run:
+        if not verify_derived_bucket(config, config.medium_bucket, medium):
+            return 0
+        if not verify_derived_bucket(config, config.long_bucket, long):
+            return 0
+
+    delete_chunk = _delete_chunk_delta(config)
     deleted = 0
     for bucket in config.raw_buckets:
         export_info = (state.get("raw_exports") or {}).get(bucket) or {}
@@ -505,35 +806,80 @@ def cleanup_raw(config: Config, state: dict[str, Any], medium: Coverage, long: C
         if start is None:
             log.info("raw cleanup waiting for downsampling coverage start | bucket=%s", bucket)
             continue
-        stop = min(exported_stop_dt, _floor_hour(medium.stop or exported_stop_dt), _floor_hour(long.stop or exported_stop_dt))
+        stop = min(exported_stop_dt, _floor_hour(medium.stop), _floor_hour(long.stop), retention_stop)
         if start >= stop:
             continue
 
-        if delete_window(config, bucket, start, stop):
-            _set_state_stop(state, "raw_deletes", bucket, stop)
-            save_state(config, state)
-            deleted += 1
+        predicates = raw_delete_predicates(config, bucket)
+        cur = start
+        while cur < stop:
+            nxt = min(cur + delete_chunk, stop)
+            if not config.dry_run and not verify_s3_archive_window(config, s3, state, bucket, cur, nxt):
+                log.error(
+                    "refusing raw delete: S3 archive verification failed | bucket=%s window=[%s -> %s]",
+                    bucket,
+                    _iso(cur),
+                    _iso(nxt),
+                )
+                break
+
+            window_deleted = False
+            for predicate in predicates:
+                if delete_window(config, bucket, cur, nxt, predicate):
+                    window_deleted = True
+
+            if window_deleted:
+                _set_state_stop(state, "raw_deletes", bucket, nxt)
+                _prune_deleted_chunks(state, bucket, nxt)
+                save_state(config, state)
+                deleted += 1
+            cur = nxt
     return deleted
 
 
-def cleanup_medium(config: Config, state: dict[str, Any], long: Coverage, stop: dt.datetime | None) -> int:
-    if stop is None:
+def cleanup_medium(
+    config: Config,
+    state: dict[str, Any],
+    long: Coverage,
+    stop: dt.datetime | None,
+    *,
+    now: dt.datetime | None = None,
+) -> int:
+    if not config.delete_enabled:
+        log.info("medium cleanup disabled")
+        return 0
+    if stop is None or long.stop is None:
         log.info("medium cleanup waiting for long downsampling watermark")
         return 0
+
+    effective_stop = min(_floor_hour(stop), _floor_hour(long.stop))
+    if now is not None:
+        retention_stop = _floor_hour(now - relativedelta(months=config.medium_retention_months))
+        effective_stop = min(effective_stop, retention_stop)
+
+    if not config.dry_run and not verify_derived_bucket(config, config.long_bucket, long):
+        return 0
+
     base_start = _parse_time(((state.get("medium_delete") or {}).get(config.medium_bucket) or {}).get("last_stop_iso", "1970-01-01T00:00:00Z"))
     start = coverage_gated_start(base_start, long)
     if start is None:
         log.info("medium cleanup waiting for long downsampling coverage start")
         return 0
-    if start >= stop:
+    if start >= effective_stop:
         return 0
 
-    predicate = f'_measurement="{config.medium_measurement}"'
-    if delete_window(config, config.medium_bucket, start, stop, predicate):
-        _set_state_stop(state, "medium_delete", config.medium_bucket, stop)
-        save_state(config, state)
-        return 1
-    return 0
+    predicate = f'_measurement="{_escape_predicate_string(config.medium_measurement)}"'
+    delete_chunk = _delete_chunk_delta(config)
+    deleted = 0
+    cur = start
+    while cur < effective_stop:
+        nxt = min(cur + delete_chunk, effective_stop)
+        if delete_window(config, config.medium_bucket, cur, nxt, predicate):
+            _set_state_stop(state, "medium_delete", config.medium_bucket, nxt)
+            save_state(config, state)
+            deleted += 1
+        cur = nxt
+    return deleted
 
 
 def run_once(config: Config) -> dict[str, Any]:
@@ -569,8 +915,8 @@ def run_once(config: Config) -> dict[str, Any]:
         else:
             log.info("raw archive waiting for downsampling watermarks")
 
-        totals["raw_delete_windows"] += cleanup_raw(config, state, medium, long)
-        totals["medium_delete_windows"] += cleanup_medium(config, state, long, medium_stop)
+        totals["raw_delete_windows"] += cleanup_raw(config, state, medium, long, s3=s3, now=now)
+        totals["medium_delete_windows"] += cleanup_medium(config, state, long, medium_stop, now=now)
 
     log.info("raw archive cleanup complete | %s", totals)
     elapsed_ms = (time.time() - started_at) * 1000

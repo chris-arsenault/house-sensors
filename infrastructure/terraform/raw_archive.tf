@@ -53,6 +53,7 @@ data "aws_iam_policy_document" "raw_archive_runtime" {
     effect = "Allow"
     actions = [
       "s3:GetBucketLocation",
+      "s3:ListBucket",
       "s3:ListBucketMultipartUploads",
     ]
     resources = [aws_s3_bucket.raw_archive.arn]
@@ -63,6 +64,7 @@ data "aws_iam_policy_document" "raw_archive_runtime" {
     effect = "Allow"
     actions = [
       "s3:AbortMultipartUpload",
+      "s3:GetObject",
       "s3:ListMultipartUploadParts",
       "s3:PutObject",
     ]
