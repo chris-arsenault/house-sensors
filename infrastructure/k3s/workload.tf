@@ -726,7 +726,7 @@ resource "kubernetes_deployment_v1" "raw_archive_cleanup" {
               RAW_ARCHIVE_CHUNK_SLEEP_SECONDS                 = "2"
               RAW_ARCHIVE_INTERVAL_SECONDS                    = "3600"
               RAW_ARCHIVE_CREATE_S3_BUCKET                    = "false"
-              RAW_ARCHIVE_DELETE_ENABLED                      = "false"
+              RAW_ARCHIVE_DELETE_ENABLED                      = "true"
             })
             content {
               name  = env.key
